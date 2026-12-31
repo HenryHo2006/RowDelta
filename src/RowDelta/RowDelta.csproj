@@ -8,9 +8,9 @@
     <PackageId>RowDelta</PackageId>
     <Authors>Henry Ho</Authors>
     <Copyright>Copyright (c) 2026 Henry Ho</Copyright>
-    <Version>0.2.2</Version>
-    <Description>SIMD-accelerated lossless and bounded-error RGB24 compression.</Description>
-    <PackageTags>RGB24;compression;SIMD;imaging;machine-vision</PackageTags>
+    <Version>0.2.3</Version>
+    <Description>SIMD-accelerated lossless and bounded-error RGB24 and Gray8 compression.</Description>
+    <PackageTags>RGB24;Gray8;compression;SIMD;imaging;machine-vision</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>readme.MD</PackageReadmeFile>
   </PropertyGroup>

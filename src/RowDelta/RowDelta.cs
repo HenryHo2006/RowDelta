@@ -7,10 +7,10 @@ using System.Threading.Tasks;
 namespace RowDeltaCodec;
 
 /// <summary>
-/// Compresses and decompresses interleaved RGB24 images in the RowDelta RDL1 format.
+/// Compresses and decompresses RGB24 and Gray8 images in the RowDelta RDL1 format.
 /// </summary>
 /// <remarks>
-/// A frame contains the image dimensions and the per-channel error limit. The codec
+/// A frame contains the image dimensions, the image type and the per-channel error limit. The codec
 /// selects the available SIMD or scalar implementation at run time. All implementations
 /// use the same frame format.
 /// </remarks>
@@ -30,8 +30,10 @@ public static unsafe partial class RowDelta
     {
         #region 成员变量和属性
 
-        internal readonly int RowBytes;
+        internal readonly int Width;
         internal readonly int Height;
+        internal readonly ImageType Type;
+        internal readonly int RowBytes;
         internal readonly int Count;
         internal readonly int Start;
         internal readonly int Step;
@@ -43,15 +45,23 @@ public static unsafe partial class RowDelta
 
         #region 构造函数
 
-        internal Layout(int width, int height)
+        internal Layout(int width, int height, ImageType image_type)
         {
-            if (width <= 0 || width > int.MaxValue / 3)
+            int channels = image_type switch
+            {
+                ImageType.Color => 3,
+                ImageType.Mono => 1,
+                _ => throw new ArgumentOutOfRangeException(nameof(image_type))
+            };
+            if (width <= 0 || width > int.MaxValue / channels)
                 throw new ArgumentOutOfRangeException(nameof(width));
             if (height <= 0)
                 throw new ArgumentOutOfRangeException(nameof(height));
 
-            RowBytes = width * 3;
+            Width = width;
             Height = height;
+            Type = image_type;
+            RowBytes = width * channels;
             Count = 1 + (height - 1) / StripeRows;
             Start = HeaderSize + Count * 4;
             // A full-width block needs one control byte and up to 32 payload bytes.
@@ -139,10 +149,27 @@ public static unsafe partial class RowDelta
 
     private static byte ValidateHeader(byte* buffer, int length, Layout layout)
     {
-        if (length < layout.Start || length > layout.Capacity || ReadInt(buffer) != Magic ||
-            ReadInt(buffer + 4) != layout.RowBytes / 3 || ReadInt(buffer + 8) != layout.Height ||
-            (uint)ReadInt(buffer + 12) > 8)
-            throw new InvalidDataException("Invalid RowDelta header.");
+        // Check the fixed header first so a mismatch is reported by field, not as a wrong length.
+        // 先校验固定文件头，参数不符时指明具体字段，而不是笼统地报告长度错误。
+        if (length < HeaderSize)
+            throw new InvalidDataException("Truncated RowDelta header.");
+        if (ReadInt(buffer) != Magic)
+            throw new InvalidDataException("Missing RDL1 signature.");
+        int width = ReadInt(buffer + 4);
+        if (width != layout.Width)
+            throw new InvalidDataException($"Width mismatch: header {width}, expected {layout.Width}.");
+        int height = ReadInt(buffer + 8);
+        if (height != layout.Height)
+            throw new InvalidDataException($"Height mismatch: header {height}, expected {layout.Height}.");
+        if (buffer[12] > 8)
+            throw new InvalidDataException($"Invalid error limit in header: {buffer[12]}.");
+        var type = (ImageType)buffer[13];
+        if (type != layout.Type)
+            throw new InvalidDataException($"Image type mismatch: header {type}, expected {layout.Type}.");
+        if (buffer[14] != 0 || buffer[15] != 0)
+            throw new InvalidDataException("Reserved header bytes must be zero.");
+        if (length < layout.Start || length > layout.Capacity)
+            throw new InvalidDataException("Invalid frame length.");
 
         int start = layout.Start;
         for (int i = 0; i < layout.Count; i++)
@@ -189,38 +216,39 @@ public static unsafe partial class RowDelta
     #region 公共函数
 
     /// <summary>
-    /// Returns a capacity guaranteed to hold any RGB24 frame of the given dimensions.
+    /// Returns a capacity guaranteed to hold any frame of the given dimensions and image type.
     /// </summary>
     /// <param name="width">The image width in pixels. Must be positive.</param>
     /// <param name="height">The number of image rows. Must be positive.</param>
+    /// <param name="image_type">The pixel layout: <see cref="ImageType.Color"/> or <see cref="ImageType.Mono"/>.</param>
     /// <returns>
     /// The worst-case frame size in bytes, including the header, stripe table and padding.
     /// This capacity works for every supported error limit, stride and thread count.
     /// </returns>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Either dimension is nonpositive, or the row size or maximum frame size exceeds
+    /// Either dimension is nonpositive, <paramref name="image_type"/> is undefined, or the row size or maximum frame size exceeds
     /// <see cref="int.MaxValue"/> bytes.
     /// </exception>
     /// <remarks>
     /// Smaller buffers are accepted when the actual frame fits. Use the length returned by
     /// <see cref="Encode"/> when storing or decoding the resulting frame.
     /// </remarks>
-    public static int GetMaxEncodedSize(int width, int height)
+    public static int GetMaxEncodedSize(int width, int height, ImageType image_type)
     {
-        var layout = new Layout(width, height);
+        var layout = new Layout(width, height, image_type);
         return layout.Capacity;
     }
 
     /// <summary>
-    /// Encodes an RGB24 image into a single lossless or bounded-error RDL1 frame.
+    /// Encodes an RGB24 or Gray8 image into a single lossless or bounded-error RDL1 frame.
     /// </summary>
     /// <param name="image">
-    /// Pointer to the first logical input row. Each pixel occupies three consecutive
-    /// bytes in red, green, blue order. The encoder skips row padding.
+    /// Pointer to the first logical input row. A color pixel occupies three consecutive
+    /// bytes in red, green, blue order. A mono pixel occupies one byte. The encoder skips row padding.
     /// </param>
     /// <param name="stride">
     /// Signed byte offset from one input row to the next. Its absolute value must be
-    /// at least <c>3 * width</c>. A negative value places later rows at lower addresses.
+    /// at least <c>3 * width</c> for color or <c>width</c> for mono. A negative value places later rows at lower addresses.
     /// </param>
     /// <param name="buffer">Pointer to the start of the writable frame buffer.</param>
     /// <param name="buf_length">
@@ -230,6 +258,7 @@ public static unsafe partial class RowDelta
     /// </param>
     /// <param name="width">The image width in pixels. Must be positive.</param>
     /// <param name="height">The number of image rows. Must be positive.</param>
+    /// <param name="image_type">The input pixel layout, recorded in the frame header.</param>
     /// <param name="ignore_diff">
     /// Maximum absolute error per channel, from 0 to 8 inclusive. The default (0) is
     /// lossless. For a positive limit, the encoder reuses the reconstructed channel value
@@ -248,7 +277,7 @@ public static unsafe partial class RowDelta
     /// <paramref name="image"/> or <paramref name="buffer"/> is null.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// The dimensions, stride or address range are invalid, <paramref name="buf_length"/>
+    /// The dimensions, image type, stride or address range are invalid, <paramref name="buf_length"/>
     /// is negative, <paramref name="ignore_diff"/> exceeds 8, or <paramref name="threads"/>
     /// is less than 1.
     /// </exception>
@@ -262,9 +291,9 @@ public static unsafe partial class RowDelta
     /// space even when the final frame is smaller. Discard partial output on failure.
     /// </remarks>
     public static int Encode(byte* image, int stride, byte* buffer, int buf_length,
-        int width, int height, byte ignore_diff = 0, int threads = 1)
+        int width, int height, ImageType image_type, byte ignore_diff = 0, int threads = 1)
     {
-        var layout = new Layout(width, height);
+        var layout = new Layout(width, height, image_type);
         Validate(image, stride, buffer, buf_length, layout, threads);
         if (ignore_diff > 8)
             throw new ArgumentOutOfRangeException(nameof(ignore_diff));
@@ -274,7 +303,10 @@ public static unsafe partial class RowDelta
         WriteInt(buffer, Magic);
         WriteInt(buffer + 4, width);
         WriteInt(buffer + 8, height);
-        WriteInt(buffer + 12, ignore_diff);
+        buffer[12] = ignore_diff;
+        buffer[13] = (byte)image_type;
+        buffer[14] = 0;
+        buffer[15] = 0;
         if (threads > 1 && layout.Count > 1)
         {
             if (buf_length < layout.Capacity)
@@ -296,7 +328,7 @@ public static unsafe partial class RowDelta
     }
 
     /// <summary>
-    /// Decodes one RDL1 frame into an interleaved RGB24 image using the error limit
+    /// Decodes one RDL1 frame into an RGB24 or Gray8 image using the error limit
     /// recorded by <see cref="Encode"/>.
     /// </summary>
     /// <param name="buffer">Pointer to the first byte of the encoded frame, including its header.</param>
@@ -306,15 +338,17 @@ public static unsafe partial class RowDelta
     /// </param>
     /// <param name="image">
     /// Pointer to the first logical output row. The decoder writes three bytes per
-    /// pixel in red, green, blue order and leaves row padding untouched.
+    /// color pixel in red, green, blue order, or one byte per mono pixel, and leaves row
+    /// padding untouched.
     /// </param>
     /// <param name="stride">
     /// Signed byte offset from one output row to the next. Its absolute value must be
-    /// at least <c>3 * width</c>. The output stride may differ from the input stride used
+    /// at least <c>3 * width</c> for color or <c>width</c> for mono. The output stride may differ from the input stride used
     /// for encoding.
     /// </param>
     /// <param name="width">Expected width in pixels. Must be positive and match the frame header.</param>
     /// <param name="height">Expected row count. Must be positive and match the frame header.</param>
+    /// <param name="image_type">Expected pixel layout. Must match the frame header.</param>
     /// <param name="threads">
     /// Positive upper bound on parallel workers. Defaults to 1 and may differ from
     /// the value used for encoding.
@@ -323,12 +357,12 @@ public static unsafe partial class RowDelta
     /// <paramref name="buffer"/> or <paramref name="image"/> is null.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// The dimensions, stride or address range are invalid, <paramref name="buf_length"/>
+    /// The dimensions, image type, stride or address range are invalid, <paramref name="buf_length"/>
     /// is negative, or <paramref name="threads"/> is less than 1.
     /// </exception>
     /// <exception cref="ArgumentException">The input and output memory ranges overlap.</exception>
     /// <exception cref="InvalidDataException">
-    /// The frame length or dimensions do not match the header, or the decoder detects
+    /// The frame length, dimensions or image type do not match the header, or the decoder detects
     /// an invalid header, stripe or block.
     /// </exception>
     /// <remarks>
@@ -337,9 +371,9 @@ public static unsafe partial class RowDelta
     /// been written. RDL1 has no checksum, so structural checks cannot detect all corruption.
     /// </remarks>
     public static void Decode(byte* buffer, int buf_length, byte* image, int stride,
-        int width, int height, int threads = 1)
+        int width, int height, ImageType image_type, int threads = 1)
     {
-        var layout = new Layout(width, height);
+        var layout = new Layout(width, height, image_type);
         Validate(image, stride, buffer, buf_length, layout, threads);
         byte threshold = ValidateHeader(buffer, buf_length, layout);
         if (threads > 1 && layout.Count > 1)
